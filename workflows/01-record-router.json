@@ -1,0 +1,958 @@
+{
+  "id": "recordrouter001",
+  "name": "01 \u00b7 Record router (CRM / Sheets / Email / Slack / Payments)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "4f1608ae-b18d-5bd1-814f-c1ebf07e0469",
+      "name": "Every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -460,
+        120
+      ],
+      "disabled": true,
+      "notes": "Production trigger. Disabled so the demo is driven by the webhook instead.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "run-intake",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "e7343dde-f4fe-580f-ae14-595023a3fa34",
+      "name": "Run now (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -460,
+        320
+      ],
+      "webhookId": "e15e2867-7ebf-5f39-bdac-25ea18bdf225",
+      "notes": "POST /webhook/run-intake \u2014 what `make run` calls.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://mock-stack:8080/sheets/rows",
+        "options": {},
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "new"
+            }
+          ]
+        }
+      },
+      "id": "e3438458-36f6-58ea-977c-40030974ce9c",
+      "name": "Fetch new rows",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -220,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Google Sheets in production. Same call shape.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// The record source can hand us the rows three different ways:\n//   - already fanned out (n8n splits a top-level JSON array itself)\n//   - one item holding the array\n//   - one item holding { data: [...] }\n// Normalise all three, so swapping the source system cannot silently\n// break the fan-out.\nconst rows = [];\n\nfor (const item of $input.all()) {\n  const payload = item.json;\n\n  if (Array.isArray(payload)) {\n    rows.push(...payload);\n  } else if (Array.isArray(payload?.data)) {\n    rows.push(...payload.data);\n  } else if (payload && typeof payload === 'object' && payload.record_id !== undefined) {\n    rows.push(payload);\n  }\n}\n\n// No new rows is a normal outcome, not an error. Returning nothing ends\n// this branch quietly instead of running the rest against junk.\nreturn rows.map((row) => ({ json: row }));"
+      },
+      "id": "f1c444ec-0d9d-5e5b-aa82-aa62206f7625",
+      "name": "One item per row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One shape for everything downstream, whatever the source system\n// called its columns. Also stamps the clock so the run log can\n// report a real duration.\nconst row = $input.item.json;\n\nreturn {\n  json: {\n    row: Number(row.row),\n    record_id: String(row.record_id ?? '').trim(),\n    company: String(row.company ?? '').trim(),\n    contact_name: String(row.contact_name ?? '').trim(),\n    email: String(row.email ?? '').trim().toLowerCase(),\n    country: String(row.country ?? '').trim(),\n    amount: Number(row.amount ?? 0),\n    currency: String(row.currency ?? 'usd').toLowerCase(),\n    type: String(row.type ?? 'inbound'),\n    message: String(row.message ?? ''),\n    first_name: String(row.contact_name ?? '').split(' ')[0] || 'there',\n    last_name: String(row.contact_name ?? '').split(' ').slice(1).join(' '),\n    started_at: new Date().toISOString(),\n    execution_id: $execution.id,\n  },\n};",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "2099478e-c7b5-50ac-bf92-ab895f60f5cb",
+      "name": "Normalise record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/triage",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}"
+      },
+      "id": "2991eff0-c5a6-5997-8b44-6075b62710ac",
+      "name": "Triage with LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Claude when ANTHROPIC_API_KEY is set, a deterministic rule engine otherwise. Returns route, priority, owner, reason, confidence \u2014 and any policy override that was applied.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "6b0c72b1-e9c3-5752-aa11-cf1273dabcfa",
+                    "leftValue": "={{ $json.decision.route }}",
+                    "rightValue": "invoice",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "invoice"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "6ed86538-3ec7-549d-94c0-5e2314079192",
+                    "leftValue": "={{ $json.decision.route }}",
+                    "rightValue": "refund",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "refund"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "7b61926e-be2c-5c0d-937e-233ebab72517",
+                    "leftValue": "={{ $json.decision.route }}",
+                    "rightValue": "human_review",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "human_review"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "bae23b05-9f51-5e08-9558-e96d1af8a489",
+                    "leftValue": "={{ $json.decision.route }}",
+                    "rightValue": "reject",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "reject"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "unrouted"
+        }
+      },
+      "id": "a732efe4-6b68-589b-8d59-e4851dd4a727",
+      "name": "Route",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        660,
+        220
+      ],
+      "notes": "Four named outputs plus a fallback. An unknown route is never silently dropped.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/crm/v3/objects/contacts",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { email: $('Normalise record').item.json.email, firstname: $('Normalise record').item.json.first_name, lastname: $('Normalise record').item.json.last_name, company: $('Normalise record').item.json.company, country: $('Normalise record').item.json.country, lifecyclestage: 'customer' } }) }}"
+      },
+      "id": "528ab361-3ee9-5ce7-aef2-8aeca3bf976c",
+      "name": "Upsert contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        -200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/crm/v3/objects/deals",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { dealname: $('Normalise record').item.json.company + ' \u2014 ' + $('Normalise record').item.json.record_id, amount: $('Normalise record').item.json.amount, currency: $('Normalise record').item.json.currency, dealstage: 'contract_sent', priority: $('Triage with LLM').item.json.decision.priority, description: $('Triage with LLM').item.json.decision.summary }, associations: { contact: $json.id } }) }}"
+      },
+      "id": "99305b1c-9eff-55c9-b9d9-e756a8e9f23d",
+      "name": "Create deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        -200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/payments/v1/payment_links",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ amount: $('Normalise record').item.json.amount, currency: $('Normalise record').item.json.currency, customer_email: $('Normalise record').item.json.email, description: 'Invoice for ' + $('Normalise record').item.json.record_id, metadata: { record_id: $('Normalise record').item.json.record_id, deal_id: $json.id } }) }}"
+      },
+      "id": "b9c78da3-3c5d-593f-af10-bc9957bc9280",
+      "name": "Create payment link",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1300,
+        -200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "notes": "Retries 3\u00d7 with a 2s backoff on 5xx. If it still fails, the error output fires instead of the workflow dying \u2014 the record is parked and a human is told.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/email/send",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ to: $('Normalise record').item.json.email, subject: 'Your invoice for ' + $('Normalise record').item.json.record_id + ' \u2014 ' + $('Normalise record').item.json.company, body: 'Hi ' + $('Normalise record').item.json.first_name + ',\\n\\nThanks for confirming. Here is the payment link for ' + $('Normalise record').item.json.record_id + ':\\n\\n' + $json.url + '\\n\\nAmount due: ' + $('Normalise record').item.json.amount.toFixed(2) + ' ' + $('Normalise record').item.json.currency.toUpperCase() + '\\nTerms: Net 45 per the MSA.\\n\\nReply to this email if anything looks wrong.\\n\\n\u2014 Grayline Operations' }) }}"
+      },
+      "id": "bcccf24f-2646-5bae-8a92-ee805ea92627",
+      "name": "Email the invoice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1520,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/slack/webhook/ops",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ level: 'success', text: ':receipt: Invoiced *' + $('Normalise record').item.json.company + '* \u2014 ' + $('Normalise record').item.json.amount.toFixed(2) + ' ' + $('Normalise record').item.json.currency.toUpperCase() + '\\nRecord ' + $('Normalise record').item.json.record_id + ' \u00b7 deal ' + $('Create deal').item.json.id + ' \u00b7 link ' + $('Create payment link').item.json.id + '\\nWhy: ' + $('Triage with LLM').item.json.decision.reason }) }}"
+      },
+      "id": "9986c4fe-1859-5193-a00d-21d799cf9a3e",
+      "name": "Slack: invoiced",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1520,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=http://mock-stack:8080/sheets/rows/{{ $('Normalise record').item.json.row }}",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'invoiced', note: 'deal ' + $('Create deal').item.json.id + ' \u00b7 ' + $('Create payment link').item.json.id + ' \u00b7 ' + $('Triage with LLM').item.json.decision.engine }) }}"
+      },
+      "id": "d8de4e90-6d13-54e4-965b-a7013fe5007b",
+      "name": "Mark invoiced",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1740,
+        -200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/slack/webhook/alerts",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ level: 'alert', text: ':rotating_light: Payment provider failed after 3 attempts for *' + $('Normalise record').item.json.record_id + '* (' + $('Normalise record').item.json.company + ', ' + $('Normalise record').item.json.amount.toFixed(2) + ' ' + $('Normalise record').item.json.currency.toUpperCase() + ').\\nThe record is parked as `failed` \u2014 nothing was charged and no email went out. Error: ' + ($json.error?.message ?? JSON.stringify($json).slice(0, 200)) }) }}"
+      },
+      "id": "0a22e11c-12b5-5053-9225-4df1ddd15958",
+      "name": "Slack: payment provider down",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1520,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=http://mock-stack:8080/sheets/rows/{{ $('Normalise record').item.json.row }}",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'failed', note: 'payment link could not be created after 3 attempts \u2014 parked for retry' }) }}"
+      },
+      "id": "ba4fcecd-5bf7-54a4-a00c-3b58b56c6ecc",
+      "name": "Mark failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1740,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/payments/v1/refunds",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ amount: $('Normalise record').item.json.amount, currency: $('Normalise record').item.json.currency, reason: $('Triage with LLM').item.json.decision.reason, charge: 'ch_' + $('Normalise record').item.json.record_id.toLowerCase(), metadata: { record_id: $('Normalise record').item.json.record_id, approved_by: 'automation', priority: $('Triage with LLM').item.json.decision.priority } }) }}"
+      },
+      "id": "3419c6ba-f0d7-514b-bf9d-e1cb8ffe15eb",
+      "name": "Create refund",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        60
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "notes": "Only reached for refunds under the auto-approval ceiling. Anything larger was moved to human_review by policy before this node could run.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/email/send",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ to: $('Normalise record').item.json.email, subject: 'Refund issued for ' + $('Normalise record').item.json.record_id, body: 'Hi ' + $('Normalise record').item.json.first_name + ',\\n\\nWe have refunded ' + $('Normalise record').item.json.amount.toFixed(2) + ' ' + $('Normalise record').item.json.currency.toUpperCase() + ' against ' + $('Normalise record').item.json.record_id + '. It should land back on your original payment method within 5 working days.\\n\\nRefund reference: ' + $json.id + '\\n\\nSorry for the trouble.\\n\\n\u2014 Grayline Operations' }) }}"
+      },
+      "id": "96f81931-eff4-5c43-9f39-7666ebf30c9d",
+      "name": "Email the refund confirmation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/slack/webhook/finance",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ level: 'info', text: ':money_with_wings: Auto-refunded ' + $('Normalise record').item.json.amount.toFixed(2) + ' ' + $('Normalise record').item.json.currency.toUpperCase() + ' to *' + $('Normalise record').item.json.company + '*\\nRecord ' + $('Normalise record').item.json.record_id + ' \u00b7 refund ' + $('Create refund').item.json.id + '\\nUnder the auto-approval ceiling. Why: ' + $('Triage with LLM').item.json.decision.reason }) }}"
+      },
+      "id": "62784e17-200f-5576-9e7c-075e79820a4b",
+      "name": "Slack: refunded",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=http://mock-stack:8080/sheets/rows/{{ $('Normalise record').item.json.row }}",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'refunded', note: 'refund ' + $('Create refund').item.json.id + ' \u00b7 ' + $('Triage with LLM').item.json.decision.engine }) }}"
+      },
+      "id": "7acb4af1-cba2-572e-a9a2-b7156450508c",
+      "name": "Mark refunded",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        60
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/crm/v3/objects/tasks",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { subject: '[' + $('Triage with LLM').item.json.decision.priority.toUpperCase() + '] Review ' + $('Normalise record').item.json.record_id + ' \u2014 ' + $('Normalise record').item.json.company, hs_task_body: $('Triage with LLM').item.json.decision.summary + '\\n\\nWhy a human: ' + $('Triage with LLM').item.json.decision.reason + ($('Triage with LLM').item.json.decision.policy_notes.length ? '\\nPolicy: ' + $('Triage with LLM').item.json.decision.policy_notes.join('; ') : '') + '\\n\\nAmount: ' + $('Normalise record').item.json.amount.toFixed(2) + ' ' + $('Normalise record').item.json.currency.toUpperCase() + '\\nCustomer said: ' + $('Normalise record').item.json.message, hs_task_priority: $('Triage with LLM').item.json.decision.priority, hs_task_owner: $('Triage with LLM').item.json.decision.owner, hs_task_status: 'NOT_STARTED' } }) }}"
+      },
+      "id": "6ddbb6f0-0ba6-5826-af19-0f13a1039c80",
+      "name": "Create review task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/slack/webhook/ops",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ level: 'warn', text: ':raised_hand: *' + $('Triage with LLM').item.json.decision.priority.toUpperCase() + '* \u2014 ' + $('Normalise record').item.json.record_id + ' (' + $('Normalise record').item.json.company + ', ' + $('Normalise record').item.json.amount.toFixed(2) + ' ' + $('Normalise record').item.json.currency.toUpperCase() + ') needs a person.\\nWhy: ' + $('Triage with LLM').item.json.decision.reason + ($('Triage with LLM').item.json.decision.policy_notes.length ? '\\nPolicy override: ' + $('Triage with LLM').item.json.decision.policy_notes.join('; ') : '') + '\\nQueued for ' + $('Triage with LLM').item.json.decision.owner + ' as task ' + $json.id + '. No money has moved.' }) }}"
+      },
+      "id": "7c29715e-d0f6-5655-810d-8790676c95a6",
+      "name": "Slack: needs a human",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=http://mock-stack:8080/sheets/rows/{{ $('Normalise record').item.json.row }}",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'needs_review', note: 'task ' + $('Create review task').item.json.id + ' \u2192 ' + $('Triage with LLM').item.json.decision.owner + ' \u00b7 ' + ($('Triage with LLM').item.json.decision.policy_notes.join('; ') || $('Triage with LLM').item.json.decision.reason) }) }}"
+      },
+      "id": "e36c0915-24c2-5665-9c98-26e10f96a6e4",
+      "name": "Mark needs review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=http://mock-stack:8080/sheets/rows/{{ $('Normalise record').item.json.row }}",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'rejected', note: 'auto-rejected: ' + $('Triage with LLM').item.json.decision.reason }) }}"
+      },
+      "id": "bdd1ef31-f35e-59d4-a748-7dafe8af1092",
+      "name": "Mark rejected",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/slack/webhook/ops",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ level: 'info', text: ':wastebasket: Rejected ' + $('Normalise record').item.json.record_id + ' \u2014 ' + $('Triage with LLM').item.json.decision.reason + ' (no notification sent to the sender)' }) }}"
+      },
+      "id": "5a598a64-76c1-5d11-b21c-9e7eea6c587d",
+      "name": "Slack: rejected",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/slack/webhook/alerts",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ level: 'alert', text: ':question: Triage returned a route this workflow does not handle for ' + $('Normalise record').item.json.record_id + ': `' + JSON.stringify($json.decision?.route) + '`. Record left untouched.' }) }}"
+      },
+      "id": "b26ecc7a-f7fd-5f6f-8e50-348e84a75460",
+      "name": "Slack: unknown route",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        720
+      ],
+      "notes": "A new route from an upgraded classifier must not silently vanish.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Every branch lands here. One row per record, whatever happened to it,\n// so 'did this record get handled and how' is answerable without\n// reading execution traces.\nconst record = $('Normalise record').item.json;\nconst decision = $('Triage with LLM').item.json.decision;\n\n// The branches that end on a sheet write hand us the updated row. The\n// ones that end on a Slack post do not, so fall back to what the route\n// means. Never report an outcome we did not establish.\nconst EXPECTED = {\n  invoice: 'invoiced',\n  refund: 'refunded',\n  human_review: 'needs_review',\n  reject: 'rejected',\n};\nconst sheetStatus = $input.item.json?.status ?? EXPECTED[decision.route] ?? null;\n\n// 'skipped' means deliberately not actioned: a human owns it now, or it\n// was junk. That is a success for the workflow and must not be counted\n// as a failure.\nconst outcome = sheetStatus === 'failed'\n  ? 'failed'\n  : sheetStatus === 'needs_review' || sheetStatus === 'rejected'\n    ? 'skipped'\n    : 'completed';\n\nreturn {\n  json: {\n    execution_id: record.execution_id,\n    record_id: record.record_id,\n    route: decision.route,\n    priority: decision.priority,\n    engine: decision.engine,\n    outcome,\n    attempts: 1,\n    duration_ms: Date.now() - new Date(record.started_at).getTime(),\n    detail: `${record.company} \u00b7 ${decision.reason}` +\n      (decision.policy_notes?.length ? ` \u00b7 policy: ${decision.policy_notes.join('; ')}` : ''),\n    artifacts: { sheet_status: sheetStatus },\n  },\n};",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "969e238a-0e1e-5a4c-b9f4-d9f60b8ea919",
+      "name": "Build run log entry",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/runs",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}"
+      },
+      "id": "ca9802a8-3756-547e-8cca-4b142b61aa15",
+      "name": "Log the run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2180,
+        160
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Fetch new rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Fetch new rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch new rows": {
+      "main": [
+        [
+          {
+            "node": "One item per row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per row": {
+      "main": [
+        [
+          {
+            "node": "Normalise record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise record": {
+      "main": [
+        [
+          {
+            "node": "Triage with LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Triage with LLM": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Upsert contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create refund",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create review task",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark rejected",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack: unknown route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert contact": {
+      "main": [
+        [
+          {
+            "node": "Create deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create deal": {
+      "main": [
+        [
+          {
+            "node": "Create payment link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create payment link": {
+      "main": [
+        [
+          {
+            "node": "Email the invoice",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Slack: invoiced",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack: payment provider down",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email the invoice": {
+      "main": [
+        [
+          {
+            "node": "Mark invoiced",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack: payment provider down": {
+      "main": [
+        [
+          {
+            "node": "Mark failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark invoiced": {
+      "main": [
+        [
+          {
+            "node": "Build run log entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark failed": {
+      "main": [
+        [
+          {
+            "node": "Build run log entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create refund": {
+      "main": [
+        [
+          {
+            "node": "Email the refund confirmation",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Slack: refunded",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack: payment provider down",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email the refund confirmation": {
+      "main": [
+        [
+          {
+            "node": "Mark refunded",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark refunded": {
+      "main": [
+        [
+          {
+            "node": "Build run log entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create review task": {
+      "main": [
+        [
+          {
+            "node": "Slack: needs a human",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack: needs a human": {
+      "main": [
+        [
+          {
+            "node": "Mark needs review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark needs review": {
+      "main": [
+        [
+          {
+            "node": "Build run log entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark rejected": {
+      "main": [
+        [
+          {
+            "node": "Slack: rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack: rejected": {
+      "main": [
+        [
+          {
+            "node": "Build run log entry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build run log entry": {
+      "main": [
+        [
+          {
+            "node": "Log the run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "errorWorkflow": "failurealerts01",
+    "timezone": "Asia/Kolkata"
+  },
+  "staticData": null,
+  "pinData": {},
+  "active": true,
+  "versionId": "9a5f790a-8588-56b0-8fa4-55430c6ecdb8",
+  "tags": [],
+  "meta": {
+    "instanceId": "automation-hub-local"
+  }
+}

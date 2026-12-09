@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Automation Hub — live view</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo">AH</span>
+      <div>
+        <h1>Automation Hub</h1>
+        <p>Every system the workflow touches, in one place. Refreshes every 2s.</p>
+      </div>
+    </div>
+    <div class="controls">
+      <span class="badge" id="engine">triage: —</span>
+      <span class="badge badge-muted" id="clock">—</span>
+      <button id="fail-once">Break payments once</button>
+      <button id="fail-three">Break payments ×3</button>
+      <button id="reset" class="danger">Reset all</button>
+    </div>
+  </header>
+
+  <section class="stats" id="stats"></section>
+
+  <main class="grid">
+    <section class="card wide">
+      <h2>Intake sheet <span class="hint">the source of truth the workflow reads and writes back to</span></h2>
+      <div class="table-wrap"><table id="rows"></table></div>
+    </section>
+
+    <section class="card">
+      <h2>Slack <span class="hint">#ops, #finance, #alerts</span></h2>
+      <div id="slack" class="feed"></div>
+    </section>
+
+    <section class="card">
+      <h2>Run log <span class="hint">one entry per record, with retry count</span></h2>
+      <div id="runs" class="feed"></div>
+    </section>
+
+    <section class="card">
+      <h2>CRM <span class="hint">contacts, deals, and the human-review queue</span></h2>
+      <div id="crm" class="feed"></div>
+    </section>
+
+    <section class="card">
+      <h2>Payments <span class="hint">links and refunds — nothing here without a decision</span></h2>
+      <div id="payments" class="feed"></div>
+    </section>
+
+    <section class="card">
+      <h2>Email <span class="hint">relayed to Mailpit · <a href="http://localhost:8025" target="_blank" rel="noopener">open inbox</a></span></h2>
+      <div id="emails" class="feed"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

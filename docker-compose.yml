@@ -1,0 +1,51 @@
+name: automation-hub
+
+services:
+  # Five "vendors" and the ops layer, in one container. Shaped like the real
+  # APIs so the n8n nodes are the nodes you would ship.
+  mock-stack:
+    build: ./services/mock-stack
+    env_file: .env
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # A real mail server with a real inbox UI, so "it sent the email" is
+  # something you can show rather than assert.
+  mailpit:
+    image: axllent/mailpit:v1.21
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    ports:
+      - "8025:8025"   # inbox
+      - "1025:1025"   # SMTP
+
+  n8n:
+    image: n8nio/n8n:1.74.1
+    env_file: .env
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: 5678
+      N8N_PROTOCOL: http
+      WEBHOOK_URL: http://localhost:5678/
+      N8N_SECURE_COOKIE: "false"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "false"
+      DB_SQLITE_POOL_SIZE: 5
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: 168
+    volumes:
+      - n8n-data:/home/node/.n8n
+      - ./workflows:/workflows:ro
+    depends_on:
+      mock-stack:
+        condition: service_healthy
+    ports:
+      - "5678:5678"
+
+volumes:
+  n8n-data:

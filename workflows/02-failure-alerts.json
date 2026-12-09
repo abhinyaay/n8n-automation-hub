@@ -1,0 +1,147 @@
+{
+  "id": "failurealerts01",
+  "name": "02 \u00b7 Failure alerts (error workflow)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "5f263e1b-26ca-56b6-83dd-a4fe5fd417fe",
+      "name": "On any workflow failure",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -360,
+        260
+      ],
+      "notes": "Fires for every workflow that names this one as its error workflow. Set it once in Settings \u2192 Error Workflow.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// n8n's error payload is nested and noisy. Flatten it into the\n// three things a person woken up by this needs: what broke, on\n// which record, and the link to the execution.\nconst error = $input.item.json;\nconst execution = error.execution ?? {};\nconst workflow = error.workflow ?? {};\nconst trigger = error.trigger ?? {};\n\nconst lastNode = execution.lastNodeExecuted ?? trigger.error?.node?.name ?? 'unknown node';\nconst message = execution.error?.message ?? trigger.error?.message ?? 'no message';\nconst stack = (execution.error?.stack ?? '').split('\\n').slice(0, 3).join('\\n');\n\n// Best effort: pull the record id off the item that was in flight.\nconst failedItem = execution.error?.context?.itemIndex !== undefined\n  ? `item ${execution.error.context.itemIndex}`\n  : 'unknown item';\n\nreturn {\n  json: {\n    workflow_name: workflow.name ?? 'unknown workflow',\n    workflow_id: workflow.id ?? null,\n    execution_id: execution.id ?? null,\n    execution_url: execution.url ?? null,\n    node: lastNode,\n    failed_item: failedItem,\n    message,\n    stack,\n    mode: execution.mode ?? 'unknown',\n    at: new Date().toISOString(),\n  },\n};"
+      },
+      "id": "abcbfcf1-3876-5e9a-9eb2-62895f9f9cac",
+      "name": "Summarise the failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -120,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/slack/webhook/alerts",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ level: 'alert', text: ':fire: *' + $json.workflow_name + '* failed\\nNode: `' + $json.node + '` (' + $json.failed_item + ')\\nError: ' + $json.message + '\\nExecution: ' + ($json.execution_url || $json.execution_id) + '\\nMode: ' + $json.mode }) }}"
+      },
+      "id": "e0680377-bc1c-5b21-8ca9-afcd7819e213",
+      "name": "Slack #alerts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        140,
+        160
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/email/send",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ to: 'oncall@grayline.test', subject: '[n8n] ' + $json.workflow_name + ' failed at ' + $json.node, body: 'Workflow: ' + $json.workflow_name + '\\nExecution: ' + ($json.execution_url || $json.execution_id) + '\\nNode: ' + $json.node + '\\nItem: ' + $json.failed_item + '\\nMode: ' + $json.mode + '\\n\\nError:\\n' + $json.message + '\\n\\nFirst frames:\\n' + $json.stack + '\\n\\nThe record was not marked as processed, so re-running the workflow picks it up again.' }) }}"
+      },
+      "id": "2bceb875-0854-5686-af90-c8d05e3f7a86",
+      "name": "Email the on-call owner",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        140,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-stack:8080/runs",
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ execution_id: String($('Summarise the failure').item.json.execution_id ?? ''), record_id: $('Summarise the failure').item.json.workflow_name + ' @ ' + $('Summarise the failure').item.json.node, outcome: 'failed', attempts: 3, route: null, detail: $('Summarise the failure').item.json.message, artifacts: { node: $('Summarise the failure').item.json.node, execution_url: $('Summarise the failure').item.json.execution_url, item: $('Summarise the failure').item.json.failed_item } }) }}"
+      },
+      "id": "4a63bfc7-984e-5323-a8b1-c4c212c629b3",
+      "name": "Log it as a failed run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        400,
+        260
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "The run log is the single place to answer 'what happened last night'. Reads the summariser by name, because $json here is Slack's ack.",
+      "notesInFlow": true
+    }
+  ],
+  "connections": {
+    "On any workflow failure": {
+      "main": [
+        [
+          {
+            "node": "Summarise the failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarise the failure": {
+      "main": [
+        [
+          {
+            "node": "Slack #alerts",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email the on-call owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack #alerts": {
+      "main": [
+        [
+          {
+            "node": "Log it as a failed run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "pinData": {},
+  "active": false,
+  "versionId": "106aebd1-d33f-5501-8c28-ffad3fc9e193",
+  "tags": [],
+  "meta": {
+    "instanceId": "automation-hub-local"
+  }
+}
