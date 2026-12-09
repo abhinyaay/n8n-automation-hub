@@ -79,3 +79,44 @@ def test_reset_restores_the_seed(client):
     client.patch("/sheets/rows/2", json={"status": "invoiced"})
     client.post("/admin/reset")
     assert len(client.get("/sheets/rows", params={"status": "new"}).json()) == 6
+
+
+def test_the_retry_counter_counts_the_calls_this_service_turned_away(client):
+    """It read zero while the sheet row beside it said "after 3 attempts".
+
+    An n8n node cannot see how many times it was retried, so the workflow
+    reports attempts=1 for every run and the dashboard summed that into
+    nothing. The service doing the rejecting is the one that can count.
+    """
+    client.post("/admin/chaos", json={"payments_fail_next": 3})
+
+    payload = {
+        "amount": 2480.0,
+        "customer_email": "dana@baxtervale.test",
+        "metadata": {"record_id": "ORD-4412"},
+    }
+    for _ in range(3):
+        assert client.post("/payments/v1/payment_links", json=payload).status_code == 503
+    assert client.post("/payments/v1/payment_links", json=payload).status_code == 200
+
+    # The workflow still reports what it knows, which is one try.
+    client.post("/runs", json={"record_id": "ORD-4412", "outcome": "completed", "attempts": 1})
+
+    run = client.get("/state").json()["runs"][0]
+    assert run["attempts"] == 4, "three rejections plus the one that worked"
+    assert client.get("/runs/stats").json()["retries"] == 3
+
+
+def test_a_clean_run_reports_no_retries(client):
+    """The correction only ever adds what was really rejected."""
+    client.post("/runs", json={"record_id": "ORD-4412", "outcome": "completed", "attempts": 1})
+    assert client.get("/runs/stats").json()["retries"] == 0
+
+
+def test_reset_clears_the_rejection_tally(client):
+    client.post("/admin/chaos", json={"payments_fail_next": 1})
+    client.post("/payments/v1/payment_links",
+                json={"amount": 10.0, "metadata": {"record_id": "ORD-9999"}})
+    client.post("/admin/reset")
+    client.post("/runs", json={"record_id": "ORD-9999", "outcome": "completed", "attempts": 1})
+    assert client.get("/runs/stats").json()["retries"] == 0

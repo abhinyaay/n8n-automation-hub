@@ -40,6 +40,14 @@ class Store:
         self.emails: list[dict] = []
         self.runs: list[dict] = []
         self.triage_calls: list[dict] = []
+        #: How many upstream calls this service rejected, per record. The
+        #: workflow reports attempts=1 for every run because an n8n node has
+        #: no view of how many times it was retried — so the counter read
+        #: "0 retries" on screen while the sheet row next to it said "after
+        #: 3 attempts". The service doing the rejecting is the one that can
+        #: count honestly, so it does.
+        self.rejected_calls: dict[str, int] = {}
+
         # Chaos knobs, used to demonstrate retries and the failure alert path.
         self.chaos: dict[str, Any] = {
             "payments_fail_rate": 0.0,
@@ -60,6 +68,7 @@ class Store:
             self.emails.clear()
             self.runs.clear()
             self.triage_calls.clear()
+            self.rejected_calls.clear()
             self.chaos.update(
                 {"payments_fail_rate": 0.0, "payments_fail_next": 0, "crm_latency_ms": 0}
             )
@@ -205,6 +214,12 @@ class Store:
             return dict(email)
 
     # ---------------------------------------------------------------- run audit
+    def note_rejected_call(self, record_id: str | None) -> None:
+        if not record_id:
+            return
+        with _lock:
+            self.rejected_calls[record_id] = self.rejected_calls.get(record_id, 0) + 1
+
     def record_run(self, payload: dict) -> dict:
         with _lock:
             entry = {
@@ -212,6 +227,11 @@ class Store:
                 "logged_at": now(),
                 **payload,
             }
+            # The workflow cannot see its own retries, so correct its count
+            # from what this service actually turned away.
+            rejected = self.rejected_calls.get(entry.get("record_id"), 0)
+            if rejected:
+                entry["attempts"] = max(int(entry.get("attempts") or 1), rejected + 1)
             self.runs.insert(0, entry)
             return dict(entry)
 

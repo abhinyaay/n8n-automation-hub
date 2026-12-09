@@ -33,12 +33,18 @@ class RefundIn(BaseModel):
     metadata: dict = Field(default_factory=dict)
 
 
-def _maybe_fail(operation: str) -> None:
+def _maybe_fail(operation: str, record_id: str | None = None) -> None:
     """Fail if the chaos knobs say to. 503 is deliberate: it is the status an
-    n8n HTTP Request node is configured to retry on."""
+    n8n HTTP Request node is configured to retry on.
+
+    Every rejection is tallied against the record, because the workflow
+    cannot count its own retries — an n8n node does not know how many times
+    it was re-run — and this is the service that turned the call away.
+    """
     remaining = int(store.chaos.get("payments_fail_next") or 0)
     if remaining > 0:
         store.chaos["payments_fail_next"] = remaining - 1
+        store.note_rejected_call(record_id)
         raise HTTPException(
             503,
             f"payment provider unavailable (injected failure, {remaining - 1} more queued)",
@@ -46,18 +52,19 @@ def _maybe_fail(operation: str) -> None:
 
     rate = float(store.chaos.get("payments_fail_rate") or 0.0)
     if rate > 0 and random.random() < rate:
+        store.note_rejected_call(record_id)
         raise HTTPException(503, f"payment provider unavailable (injected, {operation})")
 
 
 @router.post("/payment_links")
 def create_payment_link(payload: PaymentLinkIn) -> dict:
-    _maybe_fail("payment_links")
+    _maybe_fail("payment_links", payload.metadata.get("record_id"))
     return store.create_payment_link(payload.model_dump())
 
 
 @router.post("/refunds")
 def create_refund(payload: RefundIn) -> dict:
-    _maybe_fail("refunds")
+    _maybe_fail("refunds", payload.metadata.get("record_id"))
     return store.create_refund(payload.model_dump())
 
 
